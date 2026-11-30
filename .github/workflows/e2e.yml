@@ -136,7 +136,6 @@ jobs:
         with:
           path: |
             ~/.m2/repository
-            !~/.m2/repository/com/logtail
             ~/.gradle/caches/modules-2
           key: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
           # The other image's cache is a better start than nothing.
@@ -149,18 +148,29 @@ jobs:
           MATRIX: ${{ needs.plan.outputs.matrix }}
           RUNNER: ${{ matrix.runner }}
         run: |
+          # The client of an earlier run must not stay: this run takes it fresh from Maven Central or from the checkout.
+          rm -rf ~/.m2/repository/com/logtail
+          # Maven Central can answer this runner's address with HTTP 429 for many minutes, longer than Maven's retries.
+          # After the first Maven command that fails, this job reads Google's mirror of Maven Central instead.
+          maven() {
+            "$@" && return
+            [[ "$MAVEN_ARGS" != *mirror-settings.xml* ]] || return 1
+            echo "::warning::A build failed. From now on, Maven in this job reads Google's mirror of Maven Central."
+            export MAVEN_ARGS="$MAVEN_ARGS -s $GITHUB_WORKSPACE/e2e/mirror-settings.xml"
+            "$@"
+          }
           # The client build's own plugins, and in the local Maven repository the client the examples pin.
           if [ "$(jq -r '.[0].source' <<<"$MATRIX")" = checkout ]; then
-            mvn -B -ntp clean install -Dmaven.test.skip=true
+            maven mvn -B -ntp clean install -Dmaven.test.skip=true
           fi
           # exec:java runs the Maven example. The example does not pin the plugin, so Maven looks up its newest version.
-          (cd examples/maven && mvn -B -ntp exec:help -Ddetail=false)
+          maven mvn -B -ntp -f examples/maven/pom.xml exec:help -Ddetail=false
           # Each leg's compile and runtime classpath, the way the test job resolves it. A 429 can outlast the build
           # tool's own retries, so a leg gets two more tries, 2 minutes apart. What it downloaded before stays.
           jq -c --arg runner "$RUNNER" '.[] | select(.runner == $runner)' <<<"$MATRIX" | while read -r leg; do
             echo "::group::$(jq -r .name <<<"$leg")"
             for try in 1 2 3; do
-              TOOL=$(jq -r .tool <<<"$leg") JDK=$(jq -r .jdk_major <<<"$leg") LOGBACK=$(jq -r .logback <<<"$leg") \
+              maven env TOOL=$(jq -r .tool <<<"$leg") JDK=$(jq -r .jdk_major <<<"$leg") LOGBACK=$(jq -r .logback <<<"$leg") \
                 JACKSON=$(jq -r .jackson <<<"$leg") SLF4J=$(jq -r .slf4j <<<"$leg") CLIENT_FROM=$(jq -r .source <<<"$leg") \
                 bash e2e/example.sh classpath </dev/null && break
               [ "$try" -lt 3 ] || exit 1
@@ -176,7 +186,6 @@ jobs:
         with:
           path: |
             ~/.m2/repository
-            !~/.m2/repository/com/logtail
             ~/.gradle/caches/modules-2
           key: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -214,16 +223,14 @@ jobs:
             ${{ matrix.jdk }}
             21
 
-      # What the fetch job of this runner image downloaded. A re-run of failed test jobs does not run the fetch job
-      # again, so the restore key takes the newest cache of this run. logback-logtail itself is left out of the Maven
-      # repository: every job takes it fresh from Maven Central or from the checkout's build. Gradle takes the
-      # checkout's build from the Maven repository too, and a release it caches never changes.
+      # What the fetch job of this runner image downloaded in this run, logback-logtail from Maven Central included.
+      # A re-run of failed test jobs does not run the fetch job again, so the restore key takes the newest cache of
+      # this run. The next step replaces logback-logtail with the checkout's build when the run tests the checkout.
       - name: "[Setup] Restore the dependencies the fetch job downloaded"
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
-            !~/.m2/repository/com/logtail
             ~/.gradle/caches/modules-2
           key: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-

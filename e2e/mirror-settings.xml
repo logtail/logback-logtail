@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Used by the fetch job of e2e.yml only, after Maven Central answered HTTP 429: Google's mirror of Maven Central
+     holds the same files. The mirror keeps the id central, so that Maven later accepts the downloaded files as
+     files from Maven Central. -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
+  <mirrors>
+    <mirror>
+      <id>central</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+    </mirror>
+  </mirrors>
+</settings>
