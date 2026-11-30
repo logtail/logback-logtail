@@ -15,6 +15,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CENTRAL=https://repo1.maven.org/maven2
+# Google's mirror of Maven Central: the same files, maven-metadata.xml included.
+MIRROR=https://maven-central.storage-download.googleapis.com/maven2
 UNQUALIFIED='^[0-9]+(\.[0-9]+)*$'
 
 # The version pom.xml pins for the dependency with artifactId $1, and the value of property $1.
@@ -24,10 +26,23 @@ pom_pin() {
 }
 pom_property() { sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" "$ROOT/pom.xml" | head -n 1; }
 
+# The file at path $1 on Maven Central. Maven Central answers GitHub's shared runner addresses with HTTP 429 for
+# minutes at a time, longer than a retry can wait. After 3 failed tries, this file and all later ones come from the
+# mirror.
+CENTRAL_FAILED=$(mktemp -u)
+central() {
+  if [ ! -e "$CENTRAL_FAILED" ]; then
+    curl -fsS -m 60 --retry 2 --retry-delay 10 "$CENTRAL/$1" && return
+    touch "$CENTRAL_FAILED"
+    echo "::warning::Maven Central did not answer for $1. The plan reads Google's mirror of Maven Central instead." >&2
+  fi
+  curl -fsS -m 60 --retry 6 --retry-delay 10 "$MIRROR/$1"
+}
+
 # Every version of group:artifact $1 on Maven Central, one per line. Not from search.maven.org: its index lags months
 # behind Maven Central and still names logback 1.5.18 and logback-logtail 0.3.4 as the newest.
 versions() {
-  curl -fsS -m 60 --retry 6 --retry-delay 10 "$CENTRAL/$(tr . / <<<"${1%:*}")/${1#*:}/maven-metadata.xml" | sed -n 's:.*<version>\(.*\)</version>.*:\1:p'
+  central "$(tr . / <<<"${1%:*}")/${1#*:}/maven-metadata.xml" | sed -n 's:.*<version>\(.*\)</version>.*:\1:p'
 }
 
 # Whether version $1 sorts above version $2.
@@ -57,7 +72,7 @@ jackson_versions() {
 
 # The slf4j-api version logback release $1 was built with.
 slf4j_of_logback() {
-  curl -fsS -m 60 --retry 6 --retry-delay 10 "$CENTRAL/ch/qos/logback/logback-parent/$1/logback-parent-$1.pom" | sed -n 's:.*<slf4j.version>\(.*\)</slf4j.version>.*:\1:p' | head -n 1
+  central "ch/qos/logback/logback-parent/$1/logback-parent-$1.pom" | sed -n 's:.*<slf4j.version>\(.*\)</slf4j.version>.*:\1:p' | head -n 1
 }
 
 ADOPTIUM=$(curl -fsS -m 60 --retry 6 --retry-delay 10 https://api.adoptium.net/v3/info/available_releases)
