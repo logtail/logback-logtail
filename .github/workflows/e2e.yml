@@ -5,8 +5,8 @@ name: E2E
 # tells customers to) with that source's token and ingesting host, reads the stored rows back through the testing
 # team's SQL API connection, checks them exactly against e2e/expected-<maven or gradle>.json (nothing missing, extra
 # or duplicated), and deletes the source again, together with sources of earlier runs left behind for more than 3
-# hours. Before the test jobs start, one fetch job downloads every leg's dependencies, so that Maven Central sees one
-# runner instead of six. e2e/plan.sh plans three legs, each with both example projects:
+# hours. Before the test jobs start, one fetch job per runner image downloads the dependencies of that image's legs, so
+# that Maven Central sees two runners instead of six. e2e/plan.sh plans three legs, each with both example projects:
 #   floor   JDK 8 (pom.xml's maven.compiler.source) with logback-classic and jackson-databind as pom.xml pins them,
 #           and the slf4j-api that logback release was built with
 #   latest  the newest GA JDK with the newest logback-classic, jackson-databind and slf4j-api releases
@@ -77,6 +77,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       jdks: ${{ steps.plan.outputs.jdks }}
+      runners: ${{ steps.plan.outputs.runners }}
 
     steps:
       - name: "[Setup] Checkout code"
@@ -97,20 +98,27 @@ jobs:
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           # Every JDK the legs use, and JDK 21 last, so that it becomes JAVA_HOME.
           { echo 'jdks<<EOF'; jq -r '[.[].jdk | select(. != "21")] | unique | .[], "21"' <<<"$MATRIX"; echo EOF; } >> "$GITHUB_OUTPUT"
+          # Every runner image the legs use: each gets its own fetch job.
+          echo "runners=$(jq -c '[.[].runner] | unique' <<<"$MATRIX")" >> "$GITHUB_OUTPUT"
           jq . <<<"$MATRIX"
 
-  # Downloads every dependency of every leg once, on one runner, and hands them to the test jobs as a cache. Maven
-  # Central answers a burst of downloads from GitHub's shared runner addresses with HTTP 429, and six jobs that each
-  # download everything at the same moment are such a burst. The cache of the previous run is the starting point, so
-  # this job downloads only what changed since then.
+  # Downloads every dependency of a runner image's legs once, on one runner, and hands them to the test jobs as a
+  # cache. Maven Central answers a burst of downloads from GitHub's shared runner addresses with HTTP 429, and six jobs
+  # that each download everything at the same moment are such a burst. The cache of the previous run is the starting
+  # point, so this job downloads only what changed since then.
+  # One job per runner image, because the images carry different Maven versions, and each Maven version binds its own
+  # versions of the default plugins (maven-resources-plugin 3.4.0 or 3.5.0). A cache made on another image lacks them.
   fetch:
     needs: plan
+    name: fetch (${{ matrix.runner }})
     # Forks and Dependabot get no repository secrets, so their pull requests run only the plan.
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    outputs:
-      key: ${{ steps.key.outputs.key }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
 
     steps:
       - name: "[Setup] Checkout code"
@@ -122,38 +130,47 @@ jobs:
           distribution: temurin
           java-version: ${{ needs.plan.outputs.jdks }}
 
-      # A new key for every run: the cache always holds what this run's legs need. A re-run of failed test jobs keeps
-      # this job's output, so it restores the same cache.
-      - name: "[Setup] Name this run's cache"
-        id: key
-        run: echo "key=e2e-deps-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
-
+      # A new key for every run and attempt: the cache always holds what this run's legs need.
       - name: "[Setup] Restore the dependencies of the previous run"
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
-            !~/.m2/repository/com/logtail
             ~/.gradle/caches/modules-2
-          key: ${{ steps.key.outputs.key }}
-          restore-keys: e2e-deps-
+          key: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # The other image's cache is a better start than nothing.
+          restore-keys: |
+            e2e-deps-${{ matrix.runner }}-
+            e2e-deps-
 
       - name: "[Setup] Download what the legs need"
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}
+          RUNNER: ${{ matrix.runner }}
         run: |
+          # The client of an earlier run must not stay: this run takes it fresh from Maven Central or from the checkout.
+          rm -rf ~/.m2/repository/com/logtail
+          # Maven Central can answer this runner's address with HTTP 429 for many minutes, longer than Maven's retries.
+          # After the first Maven command that fails, this job reads Google's mirror of Maven Central instead.
+          maven() {
+            "$@" && return
+            [[ "$MAVEN_ARGS" != *mirror-settings.xml* ]] || return 1
+            echo "::warning::A build failed. From now on, Maven in this job reads Google's mirror of Maven Central."
+            export MAVEN_ARGS="$MAVEN_ARGS -s $GITHUB_WORKSPACE/e2e/mirror-settings.xml"
+            "$@"
+          }
           # The client build's own plugins, and in the local Maven repository the client the examples pin.
           if [ "$(jq -r '.[0].source' <<<"$MATRIX")" = checkout ]; then
-            mvn -B -ntp clean install -Dmaven.test.skip=true
+            maven mvn -B -ntp clean install -Dmaven.test.skip=true
           fi
           # exec:java runs the Maven example. The example does not pin the plugin, so Maven looks up its newest version.
-          (cd examples/maven && mvn -B -ntp exec:help -Ddetail=false)
+          maven mvn -B -ntp -f examples/maven/pom.xml exec:help -Ddetail=false
           # Each leg's compile and runtime classpath, the way the test job resolves it. A 429 can outlast the build
           # tool's own retries, so a leg gets two more tries, 2 minutes apart. What it downloaded before stays.
-          jq -c '.[]' <<<"$MATRIX" | while read -r leg; do
+          jq -c --arg runner "$RUNNER" '.[] | select(.runner == $runner)' <<<"$MATRIX" | while read -r leg; do
             echo "::group::$(jq -r .name <<<"$leg")"
             for try in 1 2 3; do
-              TOOL=$(jq -r .tool <<<"$leg") JDK=$(jq -r .jdk_major <<<"$leg") LOGBACK=$(jq -r .logback <<<"$leg") \
+              maven env TOOL=$(jq -r .tool <<<"$leg") JDK=$(jq -r .jdk_major <<<"$leg") LOGBACK=$(jq -r .logback <<<"$leg") \
                 JACKSON=$(jq -r .jackson <<<"$leg") SLF4J=$(jq -r .slf4j <<<"$leg") CLIENT_FROM=$(jq -r .source <<<"$leg") \
                 bash e2e/example.sh classpath </dev/null && break
               [ "$try" -lt 3 ] || exit 1
@@ -169,9 +186,8 @@ jobs:
         with:
           path: |
             ~/.m2/repository
-            !~/.m2/repository/com/logtail
             ~/.gradle/caches/modules-2
-          key: ${{ steps.key.outputs.key }}
+          key: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   test:
     needs: [plan, fetch]
@@ -207,17 +223,17 @@ jobs:
             ${{ matrix.jdk }}
             21
 
-      # What the fetch job downloaded for all legs. logback-logtail itself is left out of the Maven repository: every
-      # job takes it fresh from Maven Central or from the checkout's build. Gradle takes the checkout's build from the
-      # Maven repository too, and a release it caches never changes.
+      # What the fetch job of this runner image downloaded in this run, logback-logtail from Maven Central included.
+      # A re-run of failed test jobs does not run the fetch job again, so the restore key takes the newest cache of
+      # this run. The next step replaces logback-logtail with the checkout's build when the run tests the checkout.
       - name: "[Setup] Restore the dependencies the fetch job downloaded"
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
-            !~/.m2/repository/com/logtail
             ~/.gradle/caches/modules-2
-          key: ${{ needs.fetch.outputs.key }}
+          key: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: e2e-deps-${{ matrix.runner }}-${{ github.run_id }}-
           fail-on-cache-miss: true
 
       - name: "[Setup] Install the client"
