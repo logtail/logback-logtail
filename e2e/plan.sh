@@ -6,7 +6,8 @@
 #           nothing)
 #   latest  the newest GA JDK (Adoptium's most_recent_feature_release) and the newest releases of logback-classic,
 #           jackson-databind and slf4j-api on Maven Central
-#   canary  the next JDK as an early-access build (Adoptium's tip_version), and a pre-release of each library when
+#   canary  the next JDK as an early-access build (Adoptium's most_recent_feature_version, the newest JDK with a
+#           Temurin build: tip_version can name a JDK that has no build yet), and a pre-release of each library when
 #           one is newer than its newest release
 # Env: LEG (all, floor, latest or canary), TOOL (all, maven or gradle), CLIENT_FROM (checkout or central), and
 #      JDK_VERSION, LOGBACK_VERSION, JACKSON_VERSION: exact versions that replace the planned ones in every leg. An
@@ -85,7 +86,7 @@ for leg in $LEGS; do
       jackson=$(jackson_versions | newest_release)
       slf4j=$(versions org.slf4j:slf4j-api | newest_release) ;;
     canary)
-      jdk=$(jq -r .tip_version <<<"$ADOPTIUM")-ea
+      jdk=$(jq -r .most_recent_feature_version <<<"$ADOPTIUM")-ea
       logback=$(versions ch.qos.logback:logback-classic | newest_prerelease)
       jackson=$(jackson_versions | newest_prerelease)
       slf4j=$(versions org.slf4j:slf4j-api | newest_prerelease) ;;
